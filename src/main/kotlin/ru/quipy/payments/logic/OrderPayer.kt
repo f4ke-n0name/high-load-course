@@ -25,8 +25,8 @@ class OrderPayer(
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
     private val paymentService: PaymentService,
     private val meterRegistry: MeterRegistry,
-    @Value("\${payment.executor.threads:256}") private val workersAmount: Int,
-    @Value("\${payment.executor.queue-capacity:1000}") private val queueCapacity: Int,
+    @Value("\${payment.executor.threads:128}") private val workersAmount: Int,
+    @Value("\${payment.executor.queue-capacity:768}") private val queueCapacity: Int,
 ) {
 
     companion object {
