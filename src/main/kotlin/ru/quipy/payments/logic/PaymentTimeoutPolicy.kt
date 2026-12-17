@@ -1,9 +1,5 @@
 package ru.quipy.payments.logic
 
-import java.io.InterruptedIOException
-import java.net.SocketTimeoutException
-import java.time.Duration
-
 data class PaymentTimeoutPolicy(
     val serverMillis: Long,
     val callMillis: Long,
@@ -17,15 +13,16 @@ data class PaymentTimeoutPolicy(
         require(resultWriteReserveMillis >= 0) { "Result write reserve must be non-negative" }
     }
 
-    val providerTimeout: String = Duration.ofMillis(serverMillis).toString()
+    val responseReserveMillis: Long = callMillis - serverMillis
 
-    fun latestStart(deadline: Long): Long = deadline - callMillis - resultWriteReserveMillis
+    fun latestStart(deadline: Long, minimumProviderMillis: Long): Long =
+        deadline - minimumProviderMillis - responseReserveMillis - resultWriteReserveMillis
+
+    fun callBudget(deadline: Long, now: Long): Long =
+        minOf(callMillis, deadline - now - resultWriteReserveMillis)
 }
 
 internal data class PaymentProviderResponse(val body: ExternalSysResponse, val status: Int) {
     val isTimeout: Boolean
         get() = status == 408 && !body.result && body.message == "Timeout"
 }
-
-internal fun isPaymentRequestTimeout(error: Exception): Boolean =
-    error is SocketTimeoutException || (error is InterruptedIOException && error.message == "timeout")

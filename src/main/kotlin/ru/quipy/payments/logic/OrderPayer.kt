@@ -1,104 +1,86 @@
 package ru.quipy.payments.logic
 
-import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
-import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
-import org.slf4j.Logger
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
-import java.util.*
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import jakarta.annotation.PreDestroy
-import java.util.concurrent.TimeUnit
-
+import java.util.UUID
+import kotlin.math.ceil
 
 @Service
 class OrderPayer(
-    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentEventStore: PaymentEventStore,
     private val paymentService: PaymentService,
     private val meterRegistry: MeterRegistry,
-    @Value("\${payment.executor.threads:128}") private val workersAmount: Int,
-    @Value("\${payment.executor.queue-capacity:768}") private val queueCapacity: Int,
+    @Value("\${payment.admission.target-rps}") targetRps: Int,
+    @Value("\${payment.admission.processing-time-ms}") processingTimeMillis: Long,
+    @Value("\${payment.admission.headroom-ms}") headroomMillis: Long,
+    @Value("\${payment.admission.max-pending:0}") maxPendingOverride: Int,
 ) {
-
-    companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+    private val logger = LoggerFactory.getLogger(javaClass)
+    private val maxPending = run {
+        if (maxPendingOverride > 0) return@run maxPendingOverride
+        val limit = ceil(targetRps * (processingTimeMillis.toDouble() + headroomMillis) / 1_000)
+        require(limit <= Int.MAX_VALUE) { "Calculated payment admission limit is too large" }
+        limit.toInt()
     }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val pending = Semaphore(maxPending)
 
-    private val paymentExecutor by lazy {
-        require(workersAmount > 0 && queueCapacity > 0) { "Executor threads and queue capacity must be positive" }
-        ThreadPoolExecutor(
-            workersAmount,
-            workersAmount,
-            0L,
-            TimeUnit.MILLISECONDS,
-            ArrayBlockingQueue(queueCapacity),
-            NamedThreadFactory("payment-submission-executor"),
-            ThreadPoolExecutor.AbortPolicy()
-        ).also { executor ->
-            ExecutorServiceMetrics.monitor(meterRegistry, executor, "payment-submission-executor")
-        }
-    }
-
-    private val admissionWait = Timer.builder("payments.admission.wait")
-        .description("Time spent accepting a payment into the executor")
-        .register(meterRegistry)
-    private val admissionAccepted = Counter.builder("payments.admission.accepted")
-        .register(meterRegistry)
-    private val admissionStarted = Counter.builder("payments.admission.started")
-        .register(meterRegistry)
-    private val admissionRejected = Counter.builder("payments.admission.rejected")
-        .register(meterRegistry)
+    private val admissionWait = meterRegistry.timer("payments.admission.wait")
+    private val admissionAccepted = meterRegistry.counter("payments.admission.accepted")
+    private val admissionStarted = meterRegistry.counter("payments.admission.started")
+    private val admissionRejected = meterRegistry.counter("payments.admission.rejected")
+    private val processingErrors = meterRegistry.counter("payments.processing.errors")
 
     init {
-        logger.info("Payment executor: workers={}, queue={}", workersAmount, queueCapacity)
-        Gauge.builder("payments.admission.queue.size", paymentExecutor.queue) { it.size.toDouble() }
-            .register(meterRegistry)
-        Gauge.builder("payments.admission.queue.capacity", paymentExecutor.queue) {
-            (it.size + it.remainingCapacity()).toDouble()
+        Gauge.builder("payments.admission.pending", pending) {
+            (maxPending - it.availablePermits).toDouble()
         }.register(meterRegistry)
-        Gauge.builder("payments.admission.executor.active", paymentExecutor) { it.activeCount.toDouble() }
-            .register(meterRegistry)
+        Gauge.builder("payments.admission.queue.capacity") { maxPending.toDouble() }.register(meterRegistry)
     }
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long? {
         val createdAt = System.currentTimeMillis()
         val admissionSample = Timer.start(meterRegistry)
         try {
-            if (deadline <= createdAt) {
+            if (deadline <= createdAt || !pending.tryAcquire()) {
                 admissionRejected.increment()
                 return null
             }
-            paymentExecutor.submit {
-                admissionStarted.increment()
-                val createdEvent = paymentESService.create {
-                    it.create(paymentId, orderId, amount)
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-            }
+            scope.launch {
+                admissionStarted.increment()
+                try {
+                    paymentEventStore.create(paymentId, orderId, amount)
+                    paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    processingErrors.increment()
+                    logger.error("Payment processing failed: payment={}", paymentId, e)
+                }
+            }.invokeOnCompletion { pending.release() }
+
             admissionAccepted.increment()
-        } catch (e: RejectedExecutionException) {
-            admissionRejected.increment()
-            return null
+            return createdAt
         } finally {
             admissionSample.stop(admissionWait)
         }
-        return createdAt
     }
 
-    fun retryAfterMillis(): Long = 100L
+    fun retryAfterMillis() = 100L
 
     @PreDestroy
-    fun shutdown() = paymentExecutor.shutdown()
-
+    fun shutdown() = scope.cancel()
 }

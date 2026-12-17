@@ -3686,8 +3686,8 @@
                 "uid": "PBFA97CFB590B2093"
               },
               "editorMode": "code",
-              "expr": "payments_admission_queue_size",
-              "legendFormat": "queue size",
+              "expr": "payments_admission_pending",
+              "legendFormat": "pending payments",
               "range": true,
               "refId": "A"
             },
@@ -3698,7 +3698,7 @@
               },
               "editorMode": "code",
               "expr": "payments_admission_queue_capacity",
-              "legendFormat": "queue capacity",
+              "legendFormat": "pending limit",
               "range": true,
               "refId": "B"
             },
@@ -3708,13 +3708,13 @@
                 "uid": "PBFA97CFB590B2093"
               },
               "editorMode": "code",
-              "expr": "payments_admission_executor_active",
-              "legendFormat": "active executor threads",
+              "expr": "payments_external_in_flight",
+              "legendFormat": "provider requests in flight {{account}}",
               "range": true,
               "refId": "C"
             }
           ],
-          "title": "Payment Admission Queue",
+          "title": "Pending Payments",
           "type": "timeseries"
         },
         {
