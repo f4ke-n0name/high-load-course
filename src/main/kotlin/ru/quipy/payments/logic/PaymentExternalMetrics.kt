@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tags
 import io.micrometer.core.instrument.Timer
+import java.net.http.HttpClient
 import java.util.concurrent.atomic.AtomicInteger
 
 class PaymentExternalMetrics(
@@ -63,6 +64,10 @@ class PaymentExternalMetrics(
             .register(meterRegistry)
     }
 
+    private val httpVersions = HttpClient.Version.values().associateWith { version ->
+        meterRegistry.counter("payments.provider.responses.protocol", tags.and("protocol", version.name))
+    }
+
     init {
         Gauge.builder("payments.external.in.flight") { inFlightRequests.get().toDouble() }
             .tags(tags)
@@ -96,4 +101,6 @@ class PaymentExternalMetrics(
     fun responseReceived(success: Boolean) {
         if (success) successfulResponses.increment() else failedResponses.increment()
     }
+
+    fun recordHttpVersion(version: HttpClient.Version) = httpVersions.getValue(version).increment()
 }

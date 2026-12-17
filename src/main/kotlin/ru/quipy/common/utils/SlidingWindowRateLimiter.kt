@@ -1,92 +1,38 @@
 package ru.quipy.common.utils
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Duration
 import java.util.ArrayDeque
-import java.util.PriorityQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import kotlin.time.Duration.Companion.nanoseconds
 
-class SlidingWindowRateLimiter(
+internal class SlidingWindowRateLimiter(
     private val rate: Long,
-    private val window: Duration,
-    private val prioritizeDeadline: Boolean = false,
-) : RateLimiter {
+    window: Duration,
+) {
     init {
         require(rate > 0) { "Rate must be positive" }
         require(!window.isNegative && !window.isZero) { "Window must be positive" }
     }
 
     private val windowNanos = window.toNanos()
-    private val lock = ReentrantLock()
-    private val nextPermit = lock.newCondition()
+    private val mutex = Mutex()
     private val permits = ArrayDeque<Long>()
-    private val waiters = PriorityQueue(compareBy<Waiter> { it.deadline }.thenBy { it.arrivalOrder })
-    private var nextArrivalOrder = 0L
 
-    private class Waiter(val deadline: Long, val arrivalOrder: Long)
-
-    override fun tick(): Boolean = lock.withLock {
-        waiters.isEmpty() && tryAcquire(System.nanoTime())
-    }
-
-    fun tickBlocking() {
-        check(tryTickBefore(Long.MAX_VALUE))
-    }
-
-    fun tickBlocking(timeout: Duration): Boolean {
-        val millis = timeout.toMillis()
-        if (millis <= 0) return false
-        val now = System.currentTimeMillis()
-        val deadline = if (millis > Long.MAX_VALUE - now) Long.MAX_VALUE else now + millis
-        return tryTickBefore(deadline)
-    }
-
-    fun tryTickBefore(deadline: Long): Boolean {
-        lock.lockInterruptibly()
-        val waiter = if (prioritizeDeadline) {
-            Waiter(deadline, nextArrivalOrder++).also { waiters.add(it) }
-        } else {
-            null
-        }
-        try {
-            while (true) {
-                val nowMillis = System.currentTimeMillis()
-                if (deadline <= nowMillis) return false
-                val remainingNanos = TimeUnit.MILLISECONDS.toNanos(deadline - nowMillis)
-
-                if (waiter != null && waiters.peek() !== waiter) {
-                    nextPermit.awaitNanos(remainingNanos)
-                    continue
+    suspend fun tryTickBefore(deadline: Long): Boolean =
+        withTimeoutOrNull(deadline - System.currentTimeMillis()) {
+            mutex.withLock {
+                val full = permits.size.toLong() == rate
+                if (full) {
+                    val remaining = windowNanos - (System.nanoTime() - permits.first)
+                    if (remaining > 0) delay(remaining.nanoseconds)
                 }
-
-                val now = System.nanoTime()
-                if (tryAcquire(now)) return true
-
-                val waitNanos = windowNanos - (now - permits.peekFirst())
-                nextPermit.awaitNanos(minOf(waitNanos, remainingNanos))
+                if (System.currentTimeMillis() >= deadline) return@withLock false
+                if (full) permits.removeFirst()
+                permits.addLast(System.nanoTime())
+                true
             }
-        } finally {
-            if (waiter != null) {
-                val wasFirst = waiters.peek() === waiter
-                waiters.remove(waiter)
-                if (wasFirst) nextPermit.signalAll()
-            }
-            lock.unlock()
-        }
-    }
-
-    private fun tryAcquire(now: Long): Boolean {
-        removeExpiredPermits(now)
-        if (permits.size.toLong() >= rate) return false
-
-        permits.addLast(now)
-        return true
-    }
-
-    private fun removeExpiredPermits(now: Long) {
-        while (permits.isNotEmpty() && now - permits.peekFirst() >= windowNanos) {
-            permits.removeFirst()
-        }
-    }
+        } ?: false
 }
