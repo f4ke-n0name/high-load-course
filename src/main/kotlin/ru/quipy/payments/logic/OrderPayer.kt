@@ -29,10 +29,6 @@ class OrderPayer(
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
     private val maxPending = run {
-        require(targetRps > 0) { "Payment admission target RPS must be positive" }
-        require(processingTimeMillis > 0) { "Payment admission processing time must be positive" }
-        require(headroomMillis >= 0) { "Payment admission headroom must be non-negative" }
-        require(maxPendingOverride >= 0) { "Payment admission limit override must be non-negative" }
         if (maxPendingOverride > 0) return@run maxPendingOverride
         val limit = ceil(targetRps * (processingTimeMillis.toDouble() + headroomMillis) / 1_000)
         require(limit <= Int.MAX_VALUE) { "Calculated payment admission limit is too large" }
